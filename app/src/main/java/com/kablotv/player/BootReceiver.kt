@@ -24,27 +24,47 @@ class BootReceiver : BroadcastReceiver() {
         ) {
             TvWakeService.start(context)
             val pendingResult = goAsync()
+            // Philips TV açılışta kendi kablolu yayın ekranını 2. saniyede açar; 3.5 sn bekleyip üzerine geçiyoruz
             Handler(Looper.getMainLooper()).postDelayed({
                 try {
-                    launchTvApp(context)
+                    launchTvAppSafely(context)
                 } finally {
                     pendingResult.finish()
                 }
-            }, 2200L)
+            }, 3500L)
         }
     }
 
     companion object {
-        fun launchTvApp(context: Context) {
-            val launchIntent = Intent(context, MainActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
-                )
+        fun launchTvAppSafely(context: Context) {
+            try {
+                val prefs = context.getSharedPreferences("kablotv_boot_guard", Context.MODE_PRIVATE)
+                val now = System.currentTimeMillis()
+                val lastLaunch = prefs.getLong("last_launch", 0L)
+                val burstCount = prefs.getInt("burst_count", 0)
+
+                // Aynı açılış sinyalinde 4 saniye içinde mükerrer tetiklemeyi engelle
+                if (now - lastLaunch < 4000L) return
+
+                // Eğer 15 saniye içinde 3'ten fazla hızlı yeniden başlatma olduysa çökme döngüsüne karşı dur
+                val newBurst = if (now - lastLaunch < 15000L) burstCount + 1 else 1
+                prefs.edit()
+                    .putLong("last_launch", now)
+                    .putInt("burst_count", newBurst)
+                    .apply()
+
+                if (newBurst > 3) return
+
+                val launchIntent = Intent(context, MainActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    )
+                }
+                context.startActivity(launchIntent)
+            } catch (_: Exception) {
             }
-            context.startActivity(launchIntent)
         }
     }
 }
@@ -52,6 +72,10 @@ class BootReceiver : BroadcastReceiver() {
 class TvWakeService : Service() {
 
     private var screenReceiver: BroadcastReceiver? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val wakeLaunchRunnable = Runnable {
+        BootReceiver.launchTvAppSafely(applicationContext)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -67,9 +91,10 @@ class TvWakeService : Service() {
                 if (intent?.action == Intent.ACTION_SCREEN_ON ||
                     intent?.action == Intent.ACTION_USER_PRESENT
                 ) {
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        BootReceiver.launchTvApp(context)
-                    }, 600L)
+                    // Philips TV uyandıktan sonra kendi "Kablolu Bağlantı" ekranını ~2 sn içinde açar.
+                    // 3.2 sn bekleyerek Philips tuner ekranının hemen ardından bizim uygulamayı öne getiriyoruz.
+                    mainHandler.removeCallbacks(wakeLaunchRunnable)
+                    mainHandler.postDelayed(wakeLaunchRunnable, 3200L)
                 }
             }
         }
@@ -81,6 +106,7 @@ class TvWakeService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(wakeLaunchRunnable)
         screenReceiver?.let {
             try {
                 unregisterReceiver(it)
@@ -94,22 +120,25 @@ class TvWakeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startAsLowPriorityForeground() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channelId = "kablotv_wake_service"
-            val manager = getSystemService(NotificationManager::class.java)
-            if (manager?.getNotificationChannel(channelId) == null) {
-                val channel = NotificationChannel(
-                    channelId,
-                    "KabloTV Hızlı Açılış",
-                    NotificationManager.IMPORTANCE_MIN
-                )
-                manager?.createNotificationChannel(channel)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channelId = "kablotv_wake_service"
+                val manager = getSystemService(NotificationManager::class.java)
+                if (manager?.getNotificationChannel(channelId) == null) {
+                    val channel = NotificationChannel(
+                        channelId,
+                        "KabloTV Hızlı Açılış",
+                        NotificationManager.IMPORTANCE_MIN
+                    )
+                    manager?.createNotificationChannel(channel)
+                }
+                val notification = Notification.Builder(this, channelId)
+                    .setContentTitle("KabloTV Hazır")
+                    .setSmallIcon(android.R.drawable.ic_media_play)
+                    .build()
+                startForeground(101, notification)
             }
-            val notification = Notification.Builder(this, channelId)
-                .setContentTitle("KabloTV Hazır")
-                .setSmallIcon(android.R.drawable.ic_media_play)
-                .build()
-            startForeground(101, notification)
+        } catch (_: Exception) {
         }
     }
 

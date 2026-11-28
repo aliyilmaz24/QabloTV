@@ -4,6 +4,9 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -18,6 +21,7 @@ import android.widget.TextView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -30,9 +34,15 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 
+@Suppress("UnsafeOptInUsageError")
 class MainActivity : Activity() {
 
     private var player: ExoPlayer? = null
+    private var activePlayerListener: Player.Listener? = null
+    private var activeReferer: String = "https://www.tabii.com/"
+    private var playSessionId: Long = 0L
+    private var networkRetryCount: Int = 0
+
     private lateinit var playerView: PlayerView
     private lateinit var numberBox: TextView
     private lateinit var channelPanel: View
@@ -57,6 +67,11 @@ class MainActivity : Activity() {
 
     private val hideOsdRunnable = Runnable {
         osdContainer.visibility = View.GONE
+    }
+
+    private val retryPlayRunnable = Runnable {
+        val channel = allChannels.find { it.number == currentChannelNumber } ?: allChannels.first()
+        playChannel(channel, currentUrlAttemptIndex, isRetry = true)
     }
 
     private val commitNumberRunnable = Runnable {
@@ -86,7 +101,7 @@ class MainActivity : Activity() {
         createOsdOverlay()
         TvWakeService.start(this)
 
-        val prefs = getSharedPreferences("kablotv_prefs_v3", Context.MODE_PRIVATE)
+        val prefs = getSharedPreferences("kablotv_prefs_v4", Context.MODE_PRIVATE)
         currentChannelNumber = prefs.getInt("last_channel", 22)
         if (allChannels.none { it.number == currentChannelNumber }) {
             currentChannelNumber = 22
@@ -105,13 +120,57 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        // Başarılı açılışta çökme sayacını sıfırla
+        getSharedPreferences("kablotv_boot_guard", Context.MODE_PRIVATE)
+            .edit()
+            .putInt("burst_count", 0)
+            .apply()
+
         val channel = allChannels.find { it.number == currentChannelNumber } ?: allChannels.first()
         playChannel(channel, 0)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // Uygulama arka plana atıldığında veya TV kapandığında yayını ve bekleyen görevleri ANINDA durdur
+        playSessionId++
+        handler.removeCallbacks(retryPlayRunnable)
+        handler.removeCallbacks(commitNumberRunnable)
+        player?.let { exo ->
+            try {
+                exo.playWhenReady = false
+                exo.stop()
+                exo.clearMediaItems()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     override fun onStop() {
         super.onStop()
         releasePlayer()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        releasePlayer()
+        super.onDestroy()
+    }
+
+    private fun isNetworkAvailable(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val net = cm.activeNetwork ?: return false
+                val caps = cm.getNetworkCapabilities(net) ?: return false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            } else {
+                @Suppress("DEPRECATION")
+                cm.activeNetworkInfo?.isConnected == true
+            }
+        } catch (_: Exception) {
+            true
+        }
     }
 
     private fun formatChannelNumber(num: Int): String {
@@ -159,8 +218,9 @@ class MainActivity : Activity() {
         handler.postDelayed(hideOsdRunnable, 3500L)
     }
 
-    private fun buildPlayerForChannel(channel: TvChannel): ExoPlayer {
-        releasePlayer()
+    // Tek bir sabit ExoPlayer örneği oluşturur; kanal geçişlerinde yeniden oluşturup RAM şişirmez
+    private fun getOrCreatePlayer(): ExoPlayer {
+        player?.let { return it }
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(2500, 8000, 1000, 2000)
@@ -175,75 +235,159 @@ class MainActivity : Activity() {
             )
         }
 
-        val headers = mapOf(
-            "Referer" to channel.referer,
-            "Origin" to channel.referer.removeSuffix("/")
-        )
-
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Linux; Android 7.1; Philips 55PUS7101) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .setDefaultRequestProperties(headers)
-            .setConnectTimeoutMs(7000)
-            .setReadTimeoutMs(7000)
-            .setAllowCrossProtocolRedirects(true)
+        val dynamicDataSourceFactory = DataSource.Factory {
+            val currentRef = activeReferer
+            DefaultHttpDataSource.Factory()
+                .setUserAgent("Mozilla/5.0 (Linux; Android 7.1; Philips 55PUS7101) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .setDefaultRequestProperties(
+                    mapOf(
+                        "Referer" to currentRef,
+                        "Origin" to currentRef.removeSuffix("/")
+                    )
+                )
+                .setConnectTimeoutMs(8000)
+                .setReadTimeoutMs(8000)
+                .setAllowCrossProtocolRedirects(true)
+                .createDataSource()
+        }
 
         return ExoPlayer.Builder(this)
             .setLoadControl(loadControl)
             .setTrackSelector(trackSelector)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dynamicDataSourceFactory))
             .build()
             .also { exo ->
                 player = exo
                 playerView.player = exo
-                exo.addListener(object : Player.Listener {
-                    override fun onPlaybackStateChanged(state: Int) {
-                        if (state == Player.STATE_READY) {
-                            showOsd(
-                                "${formatChannelNumber(channel.number)} • ${channel.name}",
-                                "Canlı Yayın (1080p) • ${channel.category.title}"
-                            )
-                        }
-                    }
-
-                    override fun onPlayerError(error: PlaybackException) {
-                        val nextAttempt = currentUrlAttemptIndex + 1
-                        if (nextAttempt < channel.urls.size) {
-                            playChannel(channel, nextAttempt)
-                        } else {
-                            showOsd(
-                                "${formatChannelNumber(channel.number)} • ${channel.name}",
-                                "Yayın geçici olarak kapalı, başka kanala geçebilirsiniz"
-                            )
-                        }
-                    }
-                })
             }
     }
 
     private fun releasePlayer() {
-        player?.release()
-        player = null
+        try {
+            activePlayerListener?.let { listener ->
+                player?.removeListener(listener)
+            }
+            activePlayerListener = null
+            playerView.player = null
+            player?.stop()
+            player?.clearMediaItems()
+            player?.release()
+        } catch (_: Exception) {
+        } finally {
+            player = null
+        }
     }
 
-    private fun playChannel(channel: TvChannel, urlIndex: Int) {
+    private fun playChannel(channel: TvChannel, urlIndex: Int, isRetry: Boolean = false) {
         if (channel.urls.isEmpty()) return
-        val safeIndex = urlIndex.coerceIn(0, channel.urls.lastIndex)
 
+        // Yeni oturum ID'si ata; eski kanala ait tüm gecikmeli yanıtları tamamen geçersiz kıl
+        playSessionId++
+        val session = playSessionId
+        handler.removeCallbacks(retryPlayRunnable)
+
+        val safeIndex = urlIndex.coerceIn(0, channel.urls.lastIndex)
         currentChannelNumber = channel.number
         currentUrlAttemptIndex = safeIndex
+        activeReferer = channel.referer
 
-        getSharedPreferences("kablotv_prefs_v3", Context.MODE_PRIVATE)
+        if (!isRetry) {
+            networkRetryCount = 0
+        }
+
+        getSharedPreferences("kablotv_prefs_v4", Context.MODE_PRIVATE)
             .edit()
             .putInt("last_channel", channel.number)
             .apply()
 
-        val statusSuffix = if (safeIndex == 0) "Bağlanıyor..." else "Yedek sunucuya geçiliyor (${safeIndex + 1})..."
+        // Mevcut oynatıcıyı anında durdur (arka planda eski kanalın çalması imkansız hale gelir)
+        try {
+            player?.let { exo ->
+                activePlayerListener?.let { exo.removeListener(it) }
+                activePlayerListener = null
+                exo.stop()
+                exo.clearMediaItems()
+            }
+        } catch (_: Exception) {
+        }
+
+        // TV uykudan uyandığında Wi-Fi henüz bağlanmadıysa hata vermek yerine interneti bekle
+        if (!isNetworkAvailable()) {
+            showOsd(
+                "${formatChannelNumber(channel.number)} • ${channel.name}",
+                "Wi-Fi bağlantısı bekleniyor..."
+            )
+            if (networkRetryCount < 15) {
+                networkRetryCount++
+                handler.postDelayed(retryPlayRunnable, 2000L)
+            }
+            return
+        }
+
+        val statusSuffix = if (safeIndex == 0) {
+            "Bağlanıyor..."
+        } else {
+            "Yedek sunucuya geçiliyor (${safeIndex + 1})..."
+        }
         showOsd("${formatChannelNumber(channel.number)} • ${channel.name}", statusSuffix)
 
-        val exo = buildPlayerForChannel(channel)
-        exo.setMediaItem(MediaItem.fromUri(channel.urls[safeIndex]))
-        exo.prepare()
-        exo.playWhenReady = true
+        try {
+            val exo = getOrCreatePlayer()
+            val listener = object : Player.Listener {
+                override fun onPlaybackStateChanged(state: Int) {
+                    if (session != playSessionId) return
+                    if (state == Player.STATE_READY) {
+                        networkRetryCount = 0
+                        showOsd(
+                            "${formatChannelNumber(channel.number)} • ${channel.name}",
+                            "Canlı Yayın (1080p) • ${channel.category.title}"
+                        )
+                    }
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    if (session != playSessionId) return
+
+                    // Wi-Fi yeni bağlanıyorsa DNS/ağ oturana kadar 3 kez 2 saniye arayla yeniden dene
+                    if (!isNetworkAvailable() || networkRetryCount < 3) {
+                        networkRetryCount++
+                        showOsd(
+                            "${formatChannelNumber(channel.number)} • ${channel.name}",
+                            "Bağlantı kuruluyor (${networkRetryCount}/3)..."
+                        )
+                        handler.postDelayed(retryPlayRunnable, 2000L)
+                        return
+                    }
+
+                    val nextAttempt = currentUrlAttemptIndex + 1
+                    if (nextAttempt < channel.urls.size) {
+                        networkRetryCount = 0
+                        playChannel(channel, nextAttempt)
+                    } else {
+                        showOsd(
+                            "${formatChannelNumber(channel.number)} • ${channel.name}",
+                            "Yayın geçici olarak kapalı, başka kanala geçebilirsiniz"
+                        )
+                    }
+                }
+            }
+
+            activePlayerListener = listener
+            exo.addListener(listener)
+            exo.setMediaItem(MediaItem.fromUri(channel.urls[safeIndex]))
+            exo.prepare()
+            exo.playWhenReady = true
+        } catch (_: Exception) {
+            releasePlayer()
+            showOsd(
+                "${formatChannelNumber(channel.number)} • ${channel.name}",
+                "Oynatıcı yenileniyor..."
+            )
+            if (networkRetryCount < 3) {
+                networkRetryCount++
+                handler.postDelayed(retryPlayRunnable, 1500L)
+            }
+        }
     }
 
     private fun setupChannelList() {
@@ -300,7 +444,7 @@ class MainActivity : Activity() {
                 conn.readTimeout = 6000
                 if (conn.responseCode == 200) {
                     val lines = conn.inputStream.bufferedReader().readLines()
-                    val editor = getSharedPreferences("kablotv_prefs_v3", Context.MODE_PRIVATE).edit()
+                    val editor = getSharedPreferences("kablotv_prefs_v4", Context.MODE_PRIVATE).edit()
                     var cleanTitle = ""
                     for (line in lines) {
                         val trimmed = line.trim()
