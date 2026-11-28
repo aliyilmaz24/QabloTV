@@ -1,4 +1,4 @@
-﻿package com.kablotv.player
+package com.kablotv.player
 
 enum class Category(val title: String) {
     ALL("TÜMÜ"),

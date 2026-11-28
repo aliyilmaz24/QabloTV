@@ -1,4 +1,4 @@
-﻿package com.kablotv.player
+package com.kablotv.player
 
 import android.app.Notification
 import android.app.NotificationChannel
