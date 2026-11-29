@@ -18,6 +18,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -27,6 +28,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -42,6 +44,7 @@ class MainActivity : Activity() {
     private var activeReferer: String = "https://www.tabii.com/"
     private var playSessionId: Long = 0L
     private var networkRetryCount: Int = 0
+    private var liveWindowRecoveryCount: Int = 0
 
     private lateinit var playerView: PlayerView
     private lateinit var numberBox: TextView
@@ -61,6 +64,7 @@ class MainActivity : Activity() {
     private var currentChannelNumber = 22
     private var currentUrlAttemptIndex = 0
     private var numberBuffer = ""
+    private var firstReadyShownForChannel = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val bgExecutor = Executors.newSingleThreadExecutor()
@@ -120,7 +124,6 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        // Başarılı açılışta çökme sayacını sıfırla
         getSharedPreferences("kablotv_boot_guard", Context.MODE_PRIVATE)
             .edit()
             .putInt("burst_count", 0)
@@ -132,7 +135,6 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        // Uygulama arka plana atıldığında veya TV kapandığında yayını ve bekleyen görevleri ANINDA durdur
         playSessionId++
         handler.removeCallbacks(retryPlayRunnable)
         handler.removeCallbacks(commitNumberRunnable)
@@ -218,20 +220,21 @@ class MainActivity : Activity() {
         handler.postDelayed(hideOsdRunnable, 3500L)
     }
 
-    // Tek bir sabit ExoPlayer örneği oluşturur; kanal geçişlerinde yeniden oluşturup RAM şişirmez
     private fun getOrCreatePlayer(): ExoPlayer {
         player?.let { return it }
 
+        // Tum kanallar icin 10-25 sn akilli tampon bellek (~15 MB RAM, sifir donma)
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2500, 8000, 1000, 2000)
+            .setBufferDurationsMs(10000, 25000, 1500, 3000)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
+        // 1000 Mbps hizda 1080p Full HD baslar; mac aninda sunucu yogunlasirsa yayini kesmeden anlik uyum saglar
         val trackSelector = DefaultTrackSelector(this).apply {
             setParameters(
                 buildUponParameters()
                     .setMaxVideoSize(1920, 1080)
-                    .setForceHighestSupportedBitrate(true)
+                    .setMaxVideoBitrate(12_000_000)
             )
         }
 
@@ -242,19 +245,25 @@ class MainActivity : Activity() {
                 .setDefaultRequestProperties(
                     mapOf(
                         "Referer" to currentRef,
-                        "Origin" to currentRef.removeSuffix("/")
+                        "Origin" to currentRef.removeSuffix("/"),
+                        "Connection" to "keep-alive"
                     )
                 )
-                .setConnectTimeoutMs(8000)
-                .setReadTimeoutMs(8000)
+                .setConnectTimeoutMs(15000)
+                .setReadTimeoutMs(15000)
                 .setAllowCrossProtocolRedirects(true)
                 .createDataSource()
         }
 
+        // Mac yogunlugunda tek bir video paketi gecikirse 6 kez sessizce yeniden dener
+        val mediaSourceFactory = DefaultMediaSourceFactory(dynamicDataSourceFactory)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
+
         return ExoPlayer.Builder(this)
             .setLoadControl(loadControl)
             .setTrackSelector(trackSelector)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dynamicDataSourceFactory))
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setWakeMode(C.WAKE_MODE_NETWORK) // TV Wi-Fi cipinin 2 dk sonra uyku moduna gecmesini engeller
             .build()
             .also { exo ->
                 player = exo
@@ -281,7 +290,6 @@ class MainActivity : Activity() {
     private fun playChannel(channel: TvChannel, urlIndex: Int, isRetry: Boolean = false) {
         if (channel.urls.isEmpty()) return
 
-        // Yeni oturum ID'si ata; eski kanala ait tüm gecikmeli yanıtları tamamen geçersiz kıl
         playSessionId++
         val session = playSessionId
         handler.removeCallbacks(retryPlayRunnable)
@@ -293,6 +301,8 @@ class MainActivity : Activity() {
 
         if (!isRetry) {
             networkRetryCount = 0
+            liveWindowRecoveryCount = 0
+            firstReadyShownForChannel = false
         }
 
         getSharedPreferences("kablotv_prefs_v4", Context.MODE_PRIVATE)
@@ -300,7 +310,6 @@ class MainActivity : Activity() {
             .putInt("last_channel", channel.number)
             .apply()
 
-        // Mevcut oynatıcıyı anında durdur (arka planda eski kanalın çalması imkansız hale gelir)
         try {
             player?.let { exo ->
                 activePlayerListener?.let { exo.removeListener(it) }
@@ -311,7 +320,6 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
         }
 
-        // TV uykudan uyandığında Wi-Fi henüz bağlanmadıysa hata vermek yerine interneti bekle
         if (!isNetworkAvailable()) {
             showOsd(
                 "${formatChannelNumber(channel.number)} • ${channel.name}",
@@ -338,24 +346,50 @@ class MainActivity : Activity() {
                     if (session != playSessionId) return
                     if (state == Player.STATE_READY) {
                         networkRetryCount = 0
-                        showOsd(
-                            "${formatChannelNumber(channel.number)} • ${channel.name}",
-                            "Canlı Yayın (1080p) • ${channel.category.title}"
-                        )
+                        liveWindowRecoveryCount = 0
+                        if (!firstReadyShownForChannel) {
+                            firstReadyShownForChannel = true
+                            showOsd(
+                                "${formatChannelNumber(channel.number)} • ${channel.name}",
+                                "Canlı Yayın (1080p) • ${channel.category.title}"
+                            )
+                        }
                     }
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
                     if (session != playSessionId) return
 
-                    // Wi-Fi yeni bağlanıyorsa DNS/ağ oturana kadar 3 kez 2 saniye arayla yeniden dene
-                    if (!isNetworkAvailable() || networkRetryCount < 3) {
+                    // Canli yayin penceresi geride kaldiysa yayini kapatmadan sessizce canli uca atla
+                    if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && liveWindowRecoveryCount < 15) {
+                        liveWindowRecoveryCount++
+                        try {
+                            exo.seekToDefaultPosition()
+                            exo.prepare()
+                            exo.playWhenReady = true
+                            return
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    // Anlik CDN gecikmesinde once ayni oynatici uzerinde sessizce toparla
+                    if (isNetworkAvailable() && networkRetryCount < 2) {
+                        networkRetryCount++
+                        try {
+                            exo.prepare()
+                            exo.playWhenReady = true
+                            return
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    if (!isNetworkAvailable() || networkRetryCount < 4) {
                         networkRetryCount++
                         showOsd(
                             "${formatChannelNumber(channel.number)} • ${channel.name}",
-                            "Bağlantı kuruluyor (${networkRetryCount}/3)..."
+                            "Bağlantı yenileniyor (${networkRetryCount}/4)..."
                         )
-                        handler.postDelayed(retryPlayRunnable, 2000L)
+                        handler.postDelayed(retryPlayRunnable, 1500L)
                         return
                     }
 
@@ -379,10 +413,6 @@ class MainActivity : Activity() {
             exo.playWhenReady = true
         } catch (_: Exception) {
             releasePlayer()
-            showOsd(
-                "${formatChannelNumber(channel.number)} • ${channel.name}",
-                "Oynatıcı yenileniyor..."
-            )
             if (networkRetryCount < 3) {
                 networkRetryCount++
                 handler.postDelayed(retryPlayRunnable, 1500L)

@@ -11,8 +11,8 @@ android {
         applicationId = "com.kablotv.player"
         minSdk = 21
         targetSdk = 33
-        versionCode = 4
-        versionName = "4.0"
+        versionCode = 6
+        versionName = "4.2"
     }
 
     buildTypes {

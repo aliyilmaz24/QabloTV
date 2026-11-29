@@ -24,7 +24,6 @@ class BootReceiver : BroadcastReceiver() {
         ) {
             TvWakeService.start(context)
             val pendingResult = goAsync()
-            // Philips TV açılışta kendi kablolu yayın ekranını 2. saniyede açar; 3.5 sn bekleyip üzerine geçiyoruz
             Handler(Looper.getMainLooper()).postDelayed({
                 try {
                     launchTvAppSafely(context)
@@ -43,10 +42,8 @@ class BootReceiver : BroadcastReceiver() {
                 val lastLaunch = prefs.getLong("last_launch", 0L)
                 val burstCount = prefs.getInt("burst_count", 0)
 
-                // Aynı açılış sinyalinde 4 saniye içinde mükerrer tetiklemeyi engelle
                 if (now - lastLaunch < 4000L) return
 
-                // Eğer 15 saniye içinde 3'ten fazla hızlı yeniden başlatma olduysa çökme döngüsüne karşı dur
                 val newBurst = if (now - lastLaunch < 15000L) burstCount + 1 else 1
                 prefs.edit()
                     .putLong("last_launch", now)
@@ -91,8 +88,6 @@ class TvWakeService : Service() {
                 if (intent?.action == Intent.ACTION_SCREEN_ON ||
                     intent?.action == Intent.ACTION_USER_PRESENT
                 ) {
-                    // Philips TV uyandıktan sonra kendi "Kablolu Bağlantı" ekranını ~2 sn içinde açar.
-                    // 3.2 sn bekleyerek Philips tuner ekranının hemen ardından bizim uygulamayı öne getiriyoruz.
                     mainHandler.removeCallbacks(wakeLaunchRunnable)
                     mainHandler.postDelayed(wakeLaunchRunnable, 3200L)
                 }
